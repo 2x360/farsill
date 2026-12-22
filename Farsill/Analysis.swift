@@ -86,7 +86,7 @@ final class FrameSuggestion {
     init(
         enabled: Bool, minimum: CGFloat, memory: UInt64 = ProcessInfo.processInfo.physicalMemory,
         heat: Int = ProcessInfo.processInfo.thermalState.rawValue,
-        completion: @escaping (FramingResult) -> Void
+        timeLimit: TimeInterval? = nil, completion: @escaping (FramingResult) -> Void
     ) {
         let info = ProcessInfo.processInfo
         let profile = FramingBudget.choose(
@@ -96,7 +96,7 @@ final class FrameSuggestion {
         self.minimum = minimum
         self.budget = profile
         self.completion = completion
-        self.expiry = .now() + profile.limit
+        self.expiry = .now() + (timeLimit ?? profile.limit)
     }
 
     func start(image: CGImage, pixels: Luma) {
@@ -141,7 +141,13 @@ final class FrameSuggestion {
         active = []
         lock.unlock()
         if !pending.isEmpty {
-            DispatchQueue.global(qos: .utility).async { pending.forEach { $0.cancel() } }
+            // Explicit cancellation stops immediately. When the response deadline
+            // wins the race, allow a cold model a little time to finish loading.
+            // The finished flag prevents any follow-up work or UI changes.
+            let grace: TimeInterval = cancelled || ProcessInfo.processInfo.thermalState.rawValue >= 2 ? 0 : 1.5
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + grace) {
+                pending.forEach { $0.cancel() }
+            }
         }
         if !cancelled, let result { completion(result) }
     }
@@ -159,16 +165,21 @@ final class FrameSuggestion {
         do {
             try VNImageRequestHandler(cgImage: image, options: [:]).perform(requests)
             return !isFinished
-        } catch { return false }
+        } catch {
+            #if os(macOS)
+                print("Vision request failed:", requests.map { String(describing: type(of: $0)) }, error)
+            #endif
+            return false
+        }
     }
 
     private func analyze(_ image: CGImage, _ pixels: Luma) {
         guard let input = Analysis.reduced(image, width: budget.width) else { return }
         let faces = VNDetectFaceRectanglesRequest()
-        let objects = VNGenerateObjectnessBasedSaliencyImageRequest()
-        guard perform([faces, objects], on: input) else { return }
+        let attention = VNGenerateAttentionBasedSaliencyImageRequest()
+        guard perform([faces, attention], on: input) else { return }
         let people = faces.results?.map { $0.boundingBox.yFlipped } ?? []
-        var subjects = objects.results?.first?.salientObjects?.map { $0.boundingBox.yFlipped } ?? []
+        var subjects = attention.results?.first?.salientObjects?.map { $0.boundingBox.yFlipped } ?? []
         var line: CGFloat?
         func shortlist() -> [Suggestion] {
             Composer.rank(pixels, faces: people, subjects: subjects, horizon: line, minimum: minimum, guided: true)
@@ -176,19 +187,23 @@ final class FrameSuggestion {
         var options = shortlist()
         record(FramingResult(choices: options, source: .ai))
         if budget == .standard && canInfer {
-            let attention = VNGenerateAttentionBasedSaliencyImageRequest()
+            let objects = VNGenerateObjectnessBasedSaliencyImageRequest()
             let horizon = VNDetectHorizonRequest()
-            if perform([attention, horizon], on: input) {
-                if let focus = attention.results?.first?.salientObjects?.first?.boundingBox.yFlipped,
-                    !subjects.contains(where: { hypot(focus.midX - $0.midX, focus.midY - $0.midY) < 0.10 })
-                {
-                    subjects.insert(focus, at: 0)
+            if perform([objects, horizon], on: input) {
+                for object in objects.results?.first?.salientObjects ?? [] {
+                    let focus = object.boundingBox.yFlipped
+                    if !subjects.contains(where: { hypot(focus.midX - $0.midX, focus.midY - $0.midY) < 0.10 }) {
+                        subjects.append(focus)
+                    }
                 }
                 if let angle = horizon.results?.first?.angle { line = Analysis.horizon(pixels, angle: angle) }
                 options = shortlist()
                 record(FramingResult(choices: options, source: .ai))
             }
         }
+        #if os(macOS)
+            print("Vision regions", subjects.count, "faces", people.count)
+        #endif
         guard options.count >= 2 else { return }
         var scores: [Double] = []
         for candidate in options.prefix(budget.comparisons) {
@@ -198,6 +213,9 @@ final class FrameSuggestion {
             let request = VNCalculateImageAestheticsScoresRequest()
             guard perform([request], on: crop), let score = request.results?.first?.overallScore else { break }
             scores.append(Double(score))
+            #if os(macOS)
+                print("Vision aesthetics", score)
+            #endif
             if scores.count >= 2 {
                 record(FramingResult(choices: Composer.rerank(options, aesthetics: scores), source: .ai))
             }
