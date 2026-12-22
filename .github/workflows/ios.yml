@@ -1,0 +1,71 @@
+name: Build Farsill for iPhone
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, farsill-build]
+    paths:
+      - 'Farsill/**'
+      - 'Farsill.xcodeproj/**'
+      - 'Tests/**'
+      - 'Package.swift'
+      - 'Tools/package-iphone.sh'
+      - '.github/workflows/ios.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: farsill-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tools and project
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          plutil -lint -- Farsill/Info.plist Farsill.xcodeproj/project.pbxproj
+          xcodebuild -list -project Farsill.xcodeproj
+      - name: Run core tests
+        run: swift test -c release
+      - name: Compile Release for physical iPhones
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project Farsill.xcodeproj -scheme Farsill \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+      - name: Verify device binary and package IPA
+        run: |
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Farsill.app"
+          xcrun lipo "$app/Farsill" -verify_arch arm64
+          bash Tools/package-iphone.sh "$app" "$RUNNER_TEMP/artifacts"
+      - name: Downloadable device build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Farsill-iPhone-unsigned
+          path: ${{ runner.temp }}/artifacts/Farsill-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Installation instructions
+        run: |
+          echo 'Download **Farsill-iPhone-unsigned** below and unzip the artifact once. Sign the enclosed IPA locally with AltStore Classic or Sideloadly before installing on iOS 18+. No Apple credentials are used in this workflow.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve compiler diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcode-logs
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
