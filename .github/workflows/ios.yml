@@ -21,10 +21,10 @@ concurrency:
 
 jobs:
   iphone:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Check tools and project
@@ -51,7 +51,7 @@ jobs:
           xcrun lipo "$app/Farsill" -verify_arch arm64
           bash Tools/package-iphone.sh "$app" "$RUNNER_TEMP/artifacts"
       - name: Downloadable device build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Farsill-iPhone-unsigned
           path: ${{ runner.temp }}/artifacts/Farsill-unsigned.ipa
@@ -63,7 +63,7 @@ jobs:
           echo 'Download **Farsill-iPhone-unsigned** below and unzip the artifact once. Sign the enclosed IPA locally with AltStore Classic or Sideloadly before installing on iOS 18+. No Apple credentials are used in this workflow.' >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve compiler diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xcode-logs
           path: ${{ runner.temp }}/xcodebuild.log
