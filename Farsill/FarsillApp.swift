@@ -30,6 +30,7 @@ struct Root: View {
 private struct CameraScreen: View {
     let model: Viewfinder
     @AppStorage("grid") private var grid = true
+    @AppStorage("aiFraming") private var aiFraming = false
     @AppStorage("level") private var level = true
     @State private var help = false
     @State private var replacing = false
@@ -64,7 +65,15 @@ private struct CameraScreen: View {
                         model.select((start * value.magnification).bounded(model.range.low, model.range.high))
                     }.onEnded { _ in magnifiedFrom = nil })
                 if model.phase != .unavailable {
-                    Text(model.message).font(.system(size: 14, weight: .medium)).lineLimit(1).minimumScaleFactor(
+                    HStack(spacing: 6) {
+                        if !model.options.isEmpty && aiFraming {
+                            Text(model.source == .ai ? "AI" : "Basic")
+                                .font(.system(size: 11, weight: .bold))
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                                .background(gold.opacity(0.16), in: Capsule())
+                        }
+                        Text(model.message)
+                    }.font(.system(size: 14, weight: .medium)).lineLimit(1).minimumScaleFactor(
                         0.78
                     )
                     .foregroundStyle(model.selectable || model.phase == .ready ? gold : Color.secondaryLabel)
@@ -76,6 +85,7 @@ private struct CameraScreen: View {
                 Spacer(minLength: 0)
             }.frame(width: g.size.width, height: g.size.height)
         }
+        .onChange(of: aiFraming) { _, _ in model.framingModeChanged() }
         .sheet(isPresented: $help) { Help(practice: model.practice) }.tint(gold)
         .confirmationDialog("Replace your last draft?", isPresented: $replacing, titleVisibility: .visible) {
             Button("Take a new photo") { model.shutter() }
@@ -109,6 +119,9 @@ private struct CameraScreen: View {
                 }.frame(minWidth: 44, minHeight: 44).foregroundStyle(model.timer > 0 ? gold : .white)
             }.accessibilityLabel("Shutter timer")
             Menu {
+                Toggle(isOn: $aiFraming) {
+                    Label("AI framing", systemImage: "sparkles")
+                }
                 Toggle("Thirds grid", isOn: $grid)
                 Toggle("Level", isOn: $level)
                 Button {
@@ -242,8 +255,11 @@ private struct CameraScreen: View {
             Button {
                 help = true
             } label: {
-                Label("How to frame", systemImage: "questionmark.circle").font(.caption.weight(.medium))
-                    .foregroundStyle(Color.secondaryLabel).frame(height: 42)
+                Label(
+                    aiFraming ? "AI framing on" : "How to frame",
+                    systemImage: aiFraming ? "sparkles" : "questionmark.circle"
+                ).font(.caption.weight(.medium))
+                    .foregroundStyle(aiFraming ? gold : Color.secondaryLabel).frame(height: 42)
             }
         }
     }
@@ -282,7 +298,7 @@ private struct CameraScreen: View {
                 .disabled(!model.free && model.phase != .zooming)
             Spacer()
             Button {
-                if model.phase == .live { model.suggest() } else { model.reset() }
+                if model.phase == .live { model.suggest(ai: aiFraming) } else { model.reset() }
             } label: {
                 let reset = model.phase == .ready || model.phase == .zooming
                 let live = model.phase == .live
@@ -373,6 +389,14 @@ private struct Help: View {
                     Label(
                         "Tap the sparkles for suggestions. Choose Next or Lock, or adjust the frame directly.",
                         systemImage: "sparkles")
+                }
+                Section("AI framing") {
+                    Text(
+                        "Turn on AI framing in the sliders menu. Tap the sparkles to look for faces and subjects and compare up to three compositions on this phone."
+                    )
+                    Text(
+                        "Basic framing uses contrast and geometry. It also takes over if the phone gets hot or AI is slow. Manual framing always works."
+                    )
                 }
                 Section("Take the shot") {
                     Label(

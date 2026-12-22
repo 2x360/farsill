@@ -26,58 +26,181 @@ enum Analysis {
                     data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
             else { return false }
-            c.draw(image, in: area)
+            c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
         return ok ? Luma(width: w, height: h, bytes: values) : nil
     }
 
-    static func suggest(_ image: CGImage, minimum: CGFloat) -> [Suggestion] {
-        guard let pixels = pixels(image) else { return [] }
-        let faces = VNDetectFaceRectanglesRequest()
-        let attention = VNGenerateAttentionBasedSaliencyImageRequest()
-        let horizon = VNDetectHorizonRequest()
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try? handler.perform([faces, attention, horizon])
-        let subjects = attention.results?.first?.salientObjects?.map { $0.boundingBox.yFlipped } ?? []
-        let people = faces.results?.map { $0.boundingBox.yFlipped } ?? []
+    static func horizon(_ pixels: Luma, angle: CGFloat) -> CGFloat? {
+        guard abs(angle) < 0.20, pixels.width == 384, pixels.height == 512 else { return nil }
         var line: CGFloat?
-        // Vision gives roll, not height. Look for a long, near-horizontal tonal break.
-        if let angle = horizon.results?.first?.angle, abs(angle) < 0.2 {
-            var strongest = 0
-            for y in stride(from: 100, to: 410, by: 3) {
-                var count = 0
-                for x in stride(from: 12, to: 372, by: 4) {
-                    let row = y - Int(CGFloat(x - 192) * tan(angle))
-                    if abs(pixels[x, row - 4] - pixels[x, row + 4]) > 16 { count += 1 }
-                }
-                if count > max(45, strongest) {
-                    strongest = count
-                    line = CGFloat(y) / 512
-                }
+        var strongest = 45
+        let slope = tan(angle)
+        for y in stride(from: 100, to: 410, by: 3) {
+            var count = 0
+            for x in stride(from: 12, to: 372, by: 4) {
+                let row = y - Int(CGFloat(x - 192) * slope)
+                if abs(pixels[x, row - 4] - pixels[x, row + 4]) > 16 { count += 1 }
+            }
+            if count > strongest {
+                strongest = count
+                line = CGFloat(y) / 512
             }
         }
-        var choices = Composer.rank(pixels, faces: people, subjects: subjects, horizon: line, minimum: minimum)
-        // Only run additional inference for close calls, with a latency budget.
-        if let best = choices.first, choices.count > 1, best.frame.width < 0.8,
-            best.score - choices[1].score < 0.12, ProcessInfo.processInfo.thermalState.rawValue < 2
-        {
-            let start = ProcessInfo.processInfo.systemUptime
-            var scores = [Double]()
-            for item in choices where best.score - item.score < 0.12 {
-                guard ProcessInfo.processInfo.systemUptime - start < 0.35,
-                    let crop = image.cropping(to: item.frame.inRect(area).integral)
-                else { break }
-                let request = VNCalculateImageAestheticsScoresRequest()
-                try? VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])
-                guard let score = request.results?.first?.overallScore else { break }
-                scores.append(Double(score))
+        return line
+    }
+
+    static func reduced(_ image: CGImage, width: Int) -> CGImage? {
+        guard width > 0 else { return nil }
+        let height = width * 4 / 3
+        guard
+            let buffer = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        buffer.interpolationQuality = .medium
+        buffer.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return buffer.makeImage()
+    }
+}
+
+// One instance per tap. The inexpensive fallback can complete even if a cold Vision
+// model is still loading. Never queue several inferences behind a slow request.
+final class FrameSuggestion {
+    private static let vision = DispatchQueue(
+        label: "Farsill.vision", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private static let fast = DispatchQueue(
+        label: "Farsill.frames", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let lock = NSLock()
+    private var finished = false
+    private var active: [VNRequest] = []
+    private var best: FramingResult?
+    private let minimum: CGFloat
+    private let budget: FramingBudget
+    private let enabled: Bool
+    private let completion: (FramingResult) -> Void
+    private let expiry: DispatchTime
+
+    init(
+        enabled: Bool, minimum: CGFloat, memory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        heat: Int = ProcessInfo.processInfo.thermalState.rawValue,
+        completion: @escaping (FramingResult) -> Void
+    ) {
+        let info = ProcessInfo.processInfo
+        let profile = FramingBudget.choose(
+            enabled: enabled, memory: memory,
+            lowPower: info.isLowPowerModeEnabled, heat: heat)
+        self.enabled = enabled
+        self.minimum = minimum
+        self.budget = profile
+        self.completion = completion
+        self.expiry = .now() + profile.limit
+    }
+
+    func start(image: CGImage, pixels: Luma) {
+        Self.fast.async {
+            guard !self.isFinished else { return }
+            let basic = Composer.rank(pixels, faces: [], subjects: [], horizon: nil, minimum: self.minimum)
+            self.record(FramingResult(choices: basic, source: self.enabled ? .fallback : .basic))
+            guard self.budget != .basic else {
+                self.finish()
+                return
             }
-            if scores.count > 1 {
-                for i in scores.indices { choices[i].score += scores[i] * 0.09 }
-                choices.sort { $0.score > $1.score }
+            Self.fast.asyncAfter(deadline: self.expiry) { self.finish() }
+            Self.vision.async {
+                guard self.canInfer else {
+                    self.finish()
+                    return
+                }
+                self.analyze(image, pixels)
+                self.finish()
             }
         }
-        return choices
+    }
+
+    private var isFinished: Bool { lock.withLock { finished } }
+    private var canInfer: Bool {
+        !isFinished && DispatchTime.now() < expiry && ProcessInfo.processInfo.thermalState.rawValue < 2
+    }
+    private func record(_ result: FramingResult) {
+        lock.withLock { if !finished { best = result } }
+    }
+    func cancel() { finish(cancelled: true) }
+
+    private func finish(cancelled: Bool = false) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let pending = active
+        let result = best
+        active = []
+        lock.unlock()
+        if !pending.isEmpty {
+            DispatchQueue.global(qos: .utility).async { pending.forEach { $0.cancel() } }
+        }
+        if !cancelled, let result { completion(result) }
+    }
+
+    private func perform(_ requests: [VNRequest], on image: CGImage) -> Bool {
+        guard canInfer else { return false }
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return false
+        }
+        active = requests
+        lock.unlock()
+        defer { lock.withLock { active = [] } }
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform(requests)
+            return !isFinished
+        } catch { return false }
+    }
+
+    private func analyze(_ image: CGImage, _ pixels: Luma) {
+        guard let input = Analysis.reduced(image, width: budget.width) else { return }
+        let faces = VNDetectFaceRectanglesRequest()
+        let objects = VNGenerateObjectnessBasedSaliencyImageRequest()
+        guard perform([faces, objects], on: input) else { return }
+        let people = faces.results?.map { $0.boundingBox.yFlipped } ?? []
+        var subjects = objects.results?.first?.salientObjects?.map { $0.boundingBox.yFlipped } ?? []
+        var line: CGFloat?
+        func shortlist() -> [Suggestion] {
+            Composer.rank(pixels, faces: people, subjects: subjects, horizon: line, minimum: minimum, guided: true)
+        }
+        var options = shortlist()
+        record(FramingResult(choices: options, source: .ai))
+        if budget == .standard && canInfer {
+            let attention = VNGenerateAttentionBasedSaliencyImageRequest()
+            let horizon = VNDetectHorizonRequest()
+            if perform([attention, horizon], on: input) {
+                if let focus = attention.results?.first?.salientObjects?.first?.boundingBox.yFlipped,
+                    !subjects.contains(where: { hypot(focus.midX - $0.midX, focus.midY - $0.midY) < 0.10 })
+                {
+                    subjects.insert(focus, at: 0)
+                }
+                if let angle = horizon.results?.first?.angle { line = Analysis.horizon(pixels, angle: angle) }
+                options = shortlist()
+                record(FramingResult(choices: options, source: .ai))
+            }
+        }
+        guard options.count >= 2 else { return }
+        var scores: [Double] = []
+        for candidate in options.prefix(budget.comparisons) {
+            guard canInfer, let crop = image.cropping(to: candidate.frame.inRect(Analysis.area).integral) else {
+                break
+            }
+            let request = VNCalculateImageAestheticsScoresRequest()
+            guard perform([request], on: crop), let score = request.results?.first?.overallScore else { break }
+            scores.append(Double(score))
+            if scores.count >= 2 {
+                record(FramingResult(choices: Composer.rerank(options, aesthetics: scores), source: .ai))
+            }
+        }
     }
 }

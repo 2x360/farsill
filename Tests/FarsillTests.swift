@@ -1,9 +1,10 @@
-#if canImport(CoreGraphics)
-import CoreGraphics
-#endif
 import XCTest
 
 @testable import FarsillCore
+
+#if canImport(CoreGraphics)
+    import CoreGraphics
+#endif
 
 final class FarsillTests: XCTestCase {
     func testCornersAndVision() {
@@ -113,5 +114,65 @@ final class FarsillTests: XCTestCase {
         changes.undo()
         XCTAssertEqual(changes.value, 1)
         XCTAssertFalse(changes.canUndo)
+    }
+}
+
+extension FarsillTests {
+    func testFramingBudgets() {
+        let large: UInt64 = 8 << 30
+        let compact = FramingBudget.choose(enabled: true, memory: 4 << 30, lowPower: false, heat: 0)
+        XCTAssertEqual(compact, .compact)
+        XCTAssertEqual(compact.width, 240)
+        XCTAssertEqual(compact.comparisons, 2)
+        XCTAssertEqual(compact.limit, 0.75)
+        XCTAssertEqual(FramingBudget.choose(enabled: false, memory: large, lowPower: false, heat: 0), .basic)
+        XCTAssertEqual(FramingBudget.basic.comparisons, 0)
+        XCTAssertEqual(FramingBudget.choose(enabled: true, memory: large, lowPower: false, heat: 2), .basic)
+        XCTAssertEqual(FramingBudget.choose(enabled: true, memory: large, lowPower: false, heat: 3), .basic)
+        XCTAssertEqual(FramingBudget.choose(enabled: true, memory: large, lowPower: true, heat: 0), .compact)
+        XCTAssertEqual(FramingBudget.choose(enabled: true, memory: large, lowPower: false, heat: 1), .compact)
+        XCTAssertEqual(FramingBudget.choose(enabled: true, memory: large, lowPower: false, heat: 0), .standard)
+    }
+
+    func testDistinctCompositions() {
+        let inputs = [0.2, 0.22, 0.5, 0.8, 0.9].map { x in
+            Suggestion(frame: Framing.box(at: CGPoint(x: x, y: 0.5), span: 0.3), reason: "test", score: 1)
+        }
+        let distinct = Composer.alternatives(inputs)
+        XCTAssertEqual(distinct.map(\.frame), [inputs[0].frame, inputs[2].frame, inputs[3].frame])
+    }
+
+    func testAestheticsCanChooseBetterCropAndIgnorePartialResults() {
+        let first = Suggestion(frame: Framing.box(at: .middle, span: 0.7), reason: "scene", score: 1.4)
+        let second = Suggestion(frame: Framing.box(at: .middle, span: 0.23), reason: "detail", score: 1.0)
+        let options = [first, second]
+        XCTAssertEqual(Composer.rerank(options, aesthetics: [-0.3, 0.6]).first?.frame, second.frame)
+        for invalid: [Double] in [[], [1.0], [.nan, 0.4], [0.1, 0.1, 0.1]] {
+            XCTAssertEqual(Composer.rerank(options, aesthetics: invalid).map(\.score), options.map(\.score))
+        }
+    }
+
+    func testGuidedSubjectAndFaceFraming() {
+        let target = CGRect(x: 0.73, y: 0.18, width: 0.14, height: 0.21)
+        let face = CGRect(x: 0.76, y: 0.205, width: 0.07, height: 0.07)
+        let options = Composer.rank(
+            scene(), faces: [face], subjects: [target], horizon: nil, minimum: 0.20, guided: true)
+        XCTAssertTrue(options.first?.frame.contains(target.center) == true)
+        XCTAssertLessThanOrEqual(options.count, 3)
+        for option in options {
+            XCTAssertTrue(option.frame.contains(face) || !option.frame.intersects(face))
+            XCTAssertGreaterThanOrEqual(option.frame.width, 0.20)
+            XCTAssertTrue(Framing.unit.contains(option.frame))
+        }
+    }
+
+    func testBlankAndUnreachableCrops() {
+        let blank = Luma(width: 384, height: 512, bytes: Array(repeating: 0, count: 384 * 512))
+        XCTAssertTrue(
+            Composer.rank(blank, faces: [], subjects: [Framing.unit], horizon: nil, minimum: 0.1, guided: true)
+                .isEmpty)
+        XCTAssertTrue(
+            Composer.rank(scene(), faces: [], subjects: [Framing.unit], horizon: nil, minimum: 0.99, guided: true)
+                .isEmpty)
     }
 }

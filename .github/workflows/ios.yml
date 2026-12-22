@@ -8,6 +8,7 @@ on:
       - 'Farsill/**'
       - 'Farsill.xcodeproj/**'
       - 'Tests/**'
+      - 'Tools/Analyze/**'
       - 'Package.swift'
       - 'Tools/package-iphone.sh'
       - '.github/workflows/ios.yml'
@@ -35,6 +36,12 @@ jobs:
           xcodebuild -list -project Farsill.xcodeproj
       - name: Run core tests
         run: swift test -c release
+      - name: Exercise framing on the bundled landscape
+        run: |
+          xcrun swiftc -O -target "$(uname -m)-apple-macosx15.0" \
+            Farsill/Core/*.swift Farsill/Analysis.swift Tools/Analyze/main.swift \
+            -o "$RUNNER_TEMP/framing-check"
+          "$RUNNER_TEMP/framing-check"
       - name: Compile Release for physical iPhones
         shell: bash
         run: |

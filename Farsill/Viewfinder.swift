@@ -42,6 +42,8 @@ enum Lake {
     var roll: Double?
     var note = ""
     var reason = ""
+    var source = FramingSource.basic
+    private var suggestion: FrameSuggestion?
     var options = [Suggestion]()
     var index = 0
     var denied = false
@@ -103,6 +105,8 @@ enum Lake {
         }
     }
     private func advance() {
+        suggestion?.cancel()
+        suggestion = nil
         token += 1
         gate = Alignment()
         alignmentTask?.cancel()
@@ -178,7 +182,8 @@ enum Lake {
             motion.stopDeviceMotionUpdates()
             phase = .unavailable
             note = text
-        case .suggestions(let choices): show(choices)
+        case .sample(let image, let pixels):
+            if phase == .thinking { suggestion?.start(image: image, pixels: pixels) }
         case .lost: lose()
         case .observation(let rect, let t, let edge):
             guard phase == .guiding else { return }
@@ -233,7 +238,10 @@ enum Lake {
         if practice { center = Lake.start }
         select(base)
     }
-    func suggest() {
+    func framingModeChanged() {
+        if phase == .thinking || !options.isEmpty { reset() }
+    }
+    func suggest(ai: Bool) {
         clear()
         base = zoom
         guard minimum < 0.92 else {
@@ -242,22 +250,28 @@ enum Lake {
         }
         phase = .thinking
         let id = token
-        let minSize = minimum
         let region = window
+        let request = FrameSuggestion(enabled: ai, minimum: minimum) { [weak self] result in
+            Task { @MainActor in
+                guard let self, self.token == id, self.phase == .thinking else { return }
+                self.suggestion = nil
+                self.source = result.source
+                self.show(result.choices)
+            }
+        }
+        suggestion = request
         if !practice {
-            camera.suggest(id, minimum: minSize)
+            camera.requestSample(id)
         } else {
-            Task {
-                let choices = await Task.detached(priority: .userInitiated) { () -> [Suggestion] in
-                    guard let image = Lake.crop(region), let small = Analysis.scaled(CIImage(cgImage: image))
-                    else { return [] }
-                    return Analysis.suggest(small, minimum: minSize)
-                }.value
-                if id == token { show(choices) }
+            Task.detached(priority: .userInitiated) {
+                guard let image = Lake.crop(region), let small = Analysis.scaled(CIImage(cgImage: image)),
+                    let pixels = Analysis.pixels(small)
+                else { return }
+                request.start(image: small, pixels: pixels)
             }
         }
         Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(2))
             if id == token && phase == .thinking {
                 reset()
                 note = "Try drawing a frame"

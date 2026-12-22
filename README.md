@@ -13,6 +13,14 @@ An offline, portrait-first guided camera for iPhones running iOS 18 or later. Pi
 
 No third-party dependencies, server, credentials inside the app or network connection are required. Initial Xcode setup and device signing may require internet access.
 
+## AI framing
+
+Open the sliders menu and turn on **AI framing**, then tap the yellow sparkles. This setting is off by default and persists across launches. A tap analyzes a single frame locally. **Next** cycles through the choices without rerunning analysis. **Lock** starts guidance. Turning the switch off dismisses pending suggestions, and keeps manual framing and contrast-based suggestions available.
+
+Apple Vision detects faces and salient objects. The app generates crops around those regions, avoids cutting through detected faces, removes similar framing choices and compares the strongest candidates with Vision’s image aesthetics model. Up to three different compositions are shown. The AI badge means the model-based selection ran. A Basic badge indicates fallback to contrast-based suggestions, which do not detect faces. No Apple Intelligence account, model download or cloud service is required.
+
+On phones with up to 4 GiB of memory, including iPhone 11, object and face analysis uses 240 × 320 pixels and compares up to two candidates for aesthetics. Low Power Mode or fair thermal pressure also selects that profile. The standard profile uses 336 × 448, adds attention saliency and horizon detection, and compares up to three candidates. After 750 ms in compact mode or 900 ms in standard mode the app requests the best available result and cancels any outstanding inference. These are scheduling targets. The app uses basic suggestions at serious or critical thermal pressure. Analysis resolution does not change still photo resolution.
+
 ## Try a shot
 
 - **Pick.** Draw over a distant, textured detail. Drag the yellow corner to resize or the inside to move it. Releasing locks your selection. Alternatively, tap the sparkles to analyze one view, cycle through **Next** and tap **Lock**. You can adjust or dismiss a suggestion.
@@ -26,7 +34,7 @@ No third-party dependencies, server, credentials inside the app or network conne
 - AVFoundation uses a rear virtual camera when available, with a rear wide camera fallback. The initial zoom is the device's minimum. Display factors are limited by hardware and an 8× quality cap. Some stops use digital zoom.
 - The preview, portrait analysis buffer and oriented still use a centered 3:4 crop. Camera capture requests the largest supported dimensions for the active format. A border adds pixels around the image. The practice scene is a digital crop of the bundled photo and loses resolution as you zoom.
 - The tracker compares luminance samples with the initial selection and a recent observation. It predicts local displacement, rejects low contrast, requires a stable match for 250 ms, and compares against the original patch again after zoom. The search is best suited to distant, textured, nearly stationary subjects. Rotation, repetitive patterns, large perspective changes and fast motion can fool or interrupt it.
-- Suggestions combine Vision face and saliency observations, horizon angle, local contrast, face containment and a center baseline. Closely ranked candidates may receive a Vision aesthetics score. Ranking is heuristic. Weak scenes can return a wider suggestion or invite manual framing.
+- Suggestions run separately from the capture queue. Weak scenes can return a wider suggestion or invite manual framing.
 - Edits use a small history of settings and Core Image. Final rendering starts from the original still. No full Photos library, microphone, or location permission is requested. The app has no analytics, sign-in or network code. Photos and share destinations follow the user's own sync settings.
 
 ## Verify
@@ -44,6 +52,8 @@ For an optional repeatable tracker check, run `Tools/replay.sh` with Swift, Pyth
 | Suggestions | Compare the first suggested crop with a center crop blind on 30 varied scenes. Aim for 20 preferences. Check faces and low light. |
 | Performance | Time the first suggestion, inspect preview responsiveness, and repeat for ten minutes. Analysis backs off at serious thermal pressure. |
 | Recovery | Cover the lens, pan too fast, switch apps, deny Photos, and try a phone without telephoto. Ensure reset, capture and share still work. Repeat in airplane mode. |
+
+The Actions build exercises the framing pipeline on the lake image with AI disabled, thermal fallback, compact and standard profiles. The macOS runner can take a fallback path when Vision is unavailable. Check the step log for the source of each result. On a physical iPhone 11, compare AI on and off for preview smoothness and time to first suggestion. Take a photo while analysis is pending, turn off AI mid-request, and check that no stale suggestion appears afterward. Test a cold launch, ten minutes of repeated shots, Low Power Mode and airplane mode.
 
 The native project requires a Mac for compilation and a real iPhone for camera verification. The companion **Farsill-Practice.html** can be opened offline in a browser. It is a separate interactive demonstration with three fixed compositions, a bundled photograph and approximate browser effects. It does not access the camera or run the iOS code.
 

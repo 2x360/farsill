@@ -5,7 +5,7 @@ import SwiftUI
 enum CameraEvent {
     case online(ZoomRange)
     case interrupted(String)
-    case suggestions([Suggestion])
+    case sample(CGImage, Luma)
     case observation(CGRect?, TimeInterval, edge: CGRect?)
     case lost
     case verified(CGRect?, CGFloat)
@@ -16,7 +16,6 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
     let session = AVCaptureSession()
     var deliver: ((Int, CameraEvent) -> Void)?
     private let queue = DispatchQueue(label: "Farsill.capture", qos: .userInitiated)
-    private let suggestions = DispatchQueue(label: "Farsill.suggestions", qos: .userInitiated)
     private let video = AVCaptureVideoDataOutput()
     private let still = AVCapturePhotoOutput()
     private var device: AVCaptureDevice?
@@ -31,7 +30,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
     private var observers = [NSObjectProtocol]()
     private enum Job {
         case idle
-        case suggest(CGFloat)
+        case sample
         case lock(CGRect)
         case track
         case settle(CGFloat, Double)
@@ -186,10 +185,10 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
             self.job = .idle
         }
     }
-    func suggest(_ id: Int, minimum: CGFloat) {
+    func requestSample(_ id: Int) {
         queue.async {
             self.generation = id
-            self.job = .suggest(minimum)
+            self.job = .sample
         }
     }
     func track(_ id: Int, rect: CGRect, suggested: Bool) {
@@ -225,16 +224,10 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCa
         else { return }
         switch job {
         case .idle: break
-        case .suggest(let minimum):
+        case .sample:
             job = .idle
             reference = pixels
-            let id = generation
-            suggestions.async {
-                let choices = Analysis.suggest(image, minimum: minimum)
-                self.queue.async {
-                    if id == self.generation && self.running { self.event(.suggestions(choices)) }
-                }
-            }
+            event(.sample(image, pixels))
         case .lock(let rect):
             tracker = PatchTracker(pixels, box: rect)
             if tracker == nil {
